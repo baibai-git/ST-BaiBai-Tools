@@ -32,7 +32,9 @@ async function installRegexVueManager() {
 
         if (manager.app) {
             if (!areRegexVueManagerTargetsOwned()) {
+                // 原生 loadRegexScripts 重绘过列表,通常意味着数据变了,抢回 DOM 的同时也要重读数据。
                 reclaimRegexVueManagerTargets();
+                refreshRegexVueManagerIfDataChanged();
                 scheduleNativeRegexSortableGuard(250);
                 return;
             }
@@ -53,6 +55,7 @@ async function installRegexVueManager() {
         clearRegexVueManagerTargets();
         manager.app.mount(manager.root);
         syncRegexVueManagerState();
+        installRegexVueVisibilityObserver();
         scheduleNativeRegexSortableGuard(250);
         updateRegexBulkControls();
     })();
@@ -76,6 +79,11 @@ function removeRegexVueManager() {
 
     clearTimeout(manager.syncTimer);
     manager.syncTimer = null;
+    clearTimeout(manager.dataRefreshTimer);
+    manager.dataRefreshTimer = null;
+    manager.visibilityObserver?.disconnect();
+    manager.visibilityObserver = null;
+    manager.renderedScripts = null;
     clearRegexVueScriptManualDragState(manager);
     manager.groupHeaderGesture = null;
     setRegexVueDragCursorActive(false);
@@ -111,6 +119,9 @@ function getRegexVueManagerState() {
             modulePromise: null,
             installing: null,
             syncTimer: null,
+            dataRefreshTimer: null,
+            visibilityObserver: null,
+            renderedScripts: null,
             suppressObserver: false,
             dragging: false,
             draggedScript: null,
@@ -304,6 +315,109 @@ async function syncRegexVueManagerAfterDataChange() {
     if (isRegexVueManagerActive()) {
         syncRegexVueManagerState();
     }
+}
+
+// 其他插件可能绕过 UI 直接改正则数组(增删、整条替换,或原位改名/开关),模型或画面和数据源对不上就说明过期了。
+// 比对象身份 + 上次渲染时的名字/开关,O(n) 且不读 DOM;柏宝箱自己经 Vue 代理做的修改会立刻重渲染并刷新快照,不会被误判。
+function isRegexVueListModelStale(scriptType) {
+    const manager = getRegexVueManagerState();
+    const { toRaw } = manager.vue;
+    const list = toRaw(manager.state).lists[getRegexScriptTypeKey(scriptType)];
+    const modelScripts = new Set();
+    let modelCount = 0;
+
+    for (const group of list?.groups ?? []) {
+        for (const script of group.scripts) {
+            modelScripts.add(toRaw(script));
+            modelCount += 1;
+        }
+    }
+
+    const scripts = getRegexScriptsByType(scriptType);
+
+    if (scripts.length !== modelCount) {
+        return true;
+    }
+
+    const rendered = manager.renderedScripts;
+
+    return scripts.some((script) => {
+        if (!modelScripts.has(script)) {
+            return true;
+        }
+
+        // 没渲染过的行(如折叠分组里)展开时会直接读到最新值,不用管。
+        const snapshot = rendered?.get(script);
+        return Boolean(snapshot)
+            && (snapshot.name !== (script?.scriptName || '') || snapshot.disabled !== Boolean(script?.disabled ?? false));
+    });
+}
+
+function recordRegexVueRenderedScript(script) {
+    const manager = getRegexVueManagerState();
+
+    if (!manager.vue) {
+        return;
+    }
+
+    if (!manager.renderedScripts) {
+        manager.renderedScripts = new WeakMap();
+    }
+
+    manager.renderedScripts.set(manager.vue.toRaw(script), {
+        name: script?.scriptName || '',
+        disabled: Boolean(script?.disabled ?? false),
+    });
+}
+
+function refreshRegexVueManagerIfDataChanged() {
+    const manager = getRegexVueManagerState();
+
+    if (!isRegexVueManagerActive()) {
+        return;
+    }
+
+    if (manager.dragging || manager.groupHeaderGesture) {
+        scheduleRegexVueDataRefreshCheck(250);
+        return;
+    }
+
+    const types = [REGEX_SCRIPT_TYPES.GLOBAL, REGEX_SCRIPT_TYPES.PRESET, REGEX_SCRIPT_TYPES.SCOPED];
+
+    if (types.some(isRegexVueListModelStale)) {
+        syncRegexVueManagerState();
+    }
+}
+
+function scheduleRegexVueDataRefreshCheck(delayMs = 120) {
+    const manager = getRegexVueManagerState();
+
+    if (!isRegexVueManagerActive()) {
+        return;
+    }
+
+    clearTimeout(manager.dataRefreshTimer);
+    manager.dataRefreshTimer = setTimeout(() => {
+        manager.dataRefreshTimer = null;
+        refreshRegexVueManagerIfDataChanged();
+    }, delayMs);
+}
+
+// 正则面板从隐藏变为可见时兜底比对一次(覆盖不发任何事件的外部写入)。
+function installRegexVueVisibilityObserver() {
+    const manager = getRegexVueManagerState();
+    const container = document.querySelector(REGEX_CONTAINER_SELECTOR);
+
+    if (manager.visibilityObserver || !(container instanceof HTMLElement) || typeof IntersectionObserver !== 'function') {
+        return;
+    }
+
+    manager.visibilityObserver = new IntersectionObserver((entries) => {
+        if (entries.some(entry => entry.isIntersecting)) {
+            scheduleRegexVueDataRefreshCheck();
+        }
+    });
+    manager.visibilityObserver.observe(container);
 }
 
 function buildRegexVueListModel(scriptType) {
@@ -784,6 +898,7 @@ function getRegexVuePointDistance(start, end) {
 
 function renderRegexVueScriptRow(h, model, list, script) {
     const checked = Boolean(model.selectedIds[script.id]);
+    recordRegexVueRenderedScript(script);
 
     return h('div', {
         id: script.id,
@@ -1920,6 +2035,7 @@ export {
     renderRegexVueListToolbar,
     renderRegexVueScriptRow,
     renderRegexVueTeleport,
+    scheduleRegexVueDataRefreshCheck,
     scheduleRegexVueManagerSync,
     scheduleRegexVueScriptManualDragAutoScroll,
     scheduleRegexVueScriptManualDragPlacementFrame,

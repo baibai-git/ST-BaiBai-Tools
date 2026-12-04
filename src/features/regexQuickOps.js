@@ -9,7 +9,7 @@ import { getRegexGroupSettingsRoot, getRegexPresetGroupScopeKey, importRegexPres
 import { installOptimizedRegexImportHandler, removeOptimizedRegexImportHandler } from './regexImport.js';
 import { handleRegexQuickOperationClick, preventRegexQuickOperationEvent, scheduleNativeRegexSortableGuard } from './regexNative.js';
 import { flushPendingRegexChanges, flushPendingRegexChatReload, hasPendingRegexChanges, markRegexGroupSettingsSavePending, removeRegexChatReloadVisibilityWatch, schedulePendingRegexChangesFlushCheck } from './regexPending.js';
-import { installRegexVueManager, isRegexVueManagerActive, removeRegexVueManager, scheduleRegexVueManagerSync, syncRegexVuePresetListFromContext, syncRegexVueScopedListFromContext } from './regexVue.js';
+import { installRegexVueManager, isRegexVueManagerActive, removeRegexVueManager, scheduleRegexVueDataRefreshCheck, scheduleRegexVueManagerSync, syncRegexVuePresetListFromContext, syncRegexVueScopedListFromContext } from './regexVue.js';
 import { extensionState, settings } from './state.js';
 
 function applyRegexQuickOperationOptimization() {
@@ -191,16 +191,23 @@ function installRegexVueScopedContextHandler() {
 
     const handler = () => {
         syncRegexVueScopedListFromContext();
+        scheduleRegexVueDataRefreshCheck();
     };
     const presetHandler = () => {
         syncRegexVuePresetListFromContext({ forcePortableHydration: true });
+        scheduleRegexVueDataRefreshCheck();
+    };
+    // 其他插件直接改正则数组后一般会 saveSettings,借这个事件比对一次。
+    const dataHandler = () => {
+        scheduleRegexVueDataRefreshCheck();
     };
 
-    extensionState[REGEX_VUE_SCOPED_CONTEXT_HANDLER_KEY] = { handler, presetHandler };
+    extensionState[REGEX_VUE_SCOPED_CONTEXT_HANDLER_KEY] = { handler, presetHandler, dataHandler };
     eventSource.on(event_types.CHAT_CHANGED, handler);
     eventSource.on(event_types.CHARACTER_PAGE_LOADED, handler);
     eventSource.on(event_types.PRESET_CHANGED, presetHandler);
     eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, presetHandler);
+    eventSource.on(event_types.SETTINGS_UPDATED, dataHandler);
 }
 
 function removeRegexVueScopedContextHandler() {
@@ -210,11 +217,12 @@ function removeRegexVueScopedContextHandler() {
         return;
     }
 
-    const { handler, presetHandler } = entry;
+    const { handler, presetHandler, dataHandler } = entry;
     eventSource.removeListener(event_types.CHAT_CHANGED, handler);
     eventSource.removeListener(event_types.CHARACTER_PAGE_LOADED, handler);
     eventSource.removeListener(event_types.PRESET_CHANGED, presetHandler);
     eventSource.removeListener(event_types.OAI_PRESET_CHANGED_AFTER, presetHandler);
+    eventSource.removeListener(event_types.SETTINGS_UPDATED, dataHandler);
     delete extensionState[REGEX_VUE_SCOPED_CONTEXT_HANDLER_KEY];
 }
 
